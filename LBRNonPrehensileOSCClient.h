@@ -158,6 +158,8 @@ public:
     bool get_ObjState(Eigen::Matrix<double,5,6> &_obj_data,
                       Eigen::Matrix<double, 16, 1>_lambda);
     
+    bool get_ObjState2();
+    
     bool set_robIniConfig(VectorXd &_jointV);
     
     bool get_ObjDynProp(double &_obj_mass, Matrix3d &_obj_inertia);
@@ -165,6 +167,8 @@ public:
     void addEndEff(Vector3d &_pos_offset);
     
     void set_TargetPos(Vector3d &_rel_tgt_pos);
+    
+    void set_TargetKnots();
     
     void plan_quintic_traj(double &_traj_duration);
     
@@ -185,7 +189,7 @@ public:
     
     bool pose_check();
 
-    bool traj_plan_ready, ROB_MOVE, JOINT_POS, TRAJ_ENABLED;
+    bool traj_plan_ready, ROB_MOVE, JOINT_POS, TRAJ_ENABLED, ENABLE_TILT, QP_OPTIMIZE;
     
     
     double computeJpos(double &_t, unsigned int _traj_type, unsigned int &_jId);
@@ -225,14 +229,14 @@ private:
     KDL::Frame des_pose;
     KDL::Twist des_cart_vel, des_cart_acc;
     
-    std::string logFileName, traj_type;
+    std::string logFileName, traj_type, record_data, obj_type, ctrlMode;
     double dt,t1,t2,t;
     double ini_time, final_time, current_time, exec_time;
     double poly_a, poly_b, poly_c;
     double obj_mass, s_linVel_norm, s_angVel_norm;
     double f_coeff, quat_h, g;
     double _freqHz, traj_duration, safety_factor; 
-    double OSC_kp, OSC_kd, ID_kp, ID_kd, PD_kp, PD_kd; 
+    double OSC_kp, OSC_kd, OSC_ort_kp, OSC_ort_kd, elb_kp, elb_kd, jnt_damp, ID_kp, ID_kd, PD_kp, PD_kd; 
     uint32_t execute_pose;
     uint32_t pose;
     unsigned int quat_count, _count, n_dof;
@@ -241,10 +245,8 @@ private:
     Vector3d obj_initial_pos, obj_target_pos, obj_ee_off;
     Vector3d eul_k_p1, w_k_p1, wd_k_p1;
     Vector3d target_cmd;
-    //VectorXd Q, Qd, Qdd, Q_comp, Q_ini, delta_q, Ref_pose;
-    //VectorXd Q_sense, Qd_sense, IMU_sense, q_final;
     Vector6d pose_d, twist_d, acc_d;
-    Vector7d tau, pd_tau, fric_tau, q_final, q_ini;
+    Vector7d tau, pd_tau, fric_tau, q_final, q_ini, q_des, qd_des;
     Vector7d Foff, JcolCoeff, JvisCoeff;
     
     Matrix3d obj_inertia;
@@ -252,10 +254,10 @@ private:
     std::vector<Eigen::Vector3d> pos_knots;
     std::vector<Eigen::Vector3d> vel_knots;
     std::vector<Eigen::Vector3d> acc_knots;
+    std::vector<Eigen::Vector3d> rel_tgt_knots;
     std::vector<double> time_knots;
     
     std::ofstream data_file;
-    
 };
 
 #endif // _KUKA_FRI_LBR_NONPREHENSILE_OSC_CLIENT_H

@@ -70,6 +70,7 @@
 #include <math.h>
 
 #define USE_OSC_CTRL 1
+#define USE_QP 1
 #define USE_ID_CTRL 0
 #define DEBUG 0
 #define SAVE_DATA 0
@@ -83,26 +84,59 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
     printf("LBRNonPrehensileOSCClient initialized:\n"
     "\tfrequency (Hz): %f\n",
            freqHz);
-    
-    // object dynamic properties
-    obj_mass = 0.38;   // 0.38
-    obj_inertia << 4.096e-4,1e-6,1e-6,
-                   1e-6,4.096e-4,1e-6,
-                   1e-6,1e-6,4.096e-4;
-    
+
     obj_initial_pos << 0.0,0.0,0.0; // initial pose should be updated with actual value
     obj_target_pos << 0.0,0.0,0.0;
-    obj_ee_off << 0.0,0.0,0.0; // offset position wrt endEffector
+    obj_ee_off << 0.0,0.11,0.035; // offset position wrt endEffector
     
     q_ini << q0[0],q0[1],q0[2],q0[3],q0[4],q0[5],q0[6];
     
+    record_data = "false";
+    
+    // Activate QP optimization
+    #if USE_QP
+    QP_OPTIMIZE = true;
+    #else
+    QP_OPTIMIZE = false;
+    #endif
+    
     read_controlConfigFile("/home/hp/Documents/PostDoc_PRISMA/FastRobotInterface/apps/LBRNonPrehensileOSC/config/controller_config.csv");
     std::cout<<"dt: "<<dt<<std::endl;
-    std::cout<<"trajDuration: "<<traj_duration<<std::endl;
     std::cout<<"f_coeff: "<<f_coeff<<std::endl;
     std::cout<<"traj_type: "<<traj_type<<std::endl;
+    if(traj_type == "Single")
+    {
+        std::cout<<"trajDuration: "<<traj_duration<<std::endl;
+        std::cout<<"target_cmd: "<<target_cmd.transpose()<<std::endl;
+    }
+    else
+    {
+        for(unsigned int i=0; i<time_knots.size(); i++)
+        {
+            std::cout<<"t_"<<i<<": "<<time_knots[i]<<std::endl;
+            std::cout<<"rel_cmd "<<": "<<rel_tgt_knots[i].transpose()<<std::endl;
+        }
+    }
     std::cout<<"log_filename: "<<logFileName<<std::endl;
-    std::cout<<"target_cmd: "<<target_cmd.transpose()<<std::endl;
+    std::cout<<"record_data: "<<record_data<<std::endl;
+    
+    // object dynamic properties
+    if(obj_type == "dummy")
+    {
+        obj_mass = 0.01;   // 0.38
+        obj_inertia << 1.0e-5,0.0,0.0,
+        0.0,1.0e-5,0.0,
+        0.0,0.0,1.0e-5;
+        std::cout<<"Dummy object selected !!!"<<std::endl;
+    }
+    else if(obj_type == "real")
+    {
+        obj_mass = 0.366;   // 0.38
+        obj_inertia << 3.49e-4,0.0,0.0,
+        0.0,3.49e-4,0.0,
+        0.0,0.0,3.96e-4;
+        std::cout<<"REAL object selected !!!"<<std::endl;
+    }
     
     std::fill_n(obj_pose,6,0.0);
     std::fill_n(obj_twist,6,0.0);
@@ -114,6 +148,8 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
     tau.setZero();
     pd_tau.setZero();
     q_final.setZero();
+    q_des.setZero();
+    qd_des.setZero();
     
     q_final = q_ini;
     
@@ -126,9 +162,12 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
     safety_factor = 0.95;
     g = 9.81;
     
-    OSC_kp = 20; OSC_kd = sqrt(OSC_kp)*2.5;
-    ID_kp = 25; ID_kd = sqrt(ID_kp)*2.5;
-    PD_kp = 25; PD_kd = sqrt(PD_kp)*2.5;
+    OSC_kp = 25; OSC_kd = std::sqrt(OSC_kp)*2.5;
+    OSC_ort_kp = 150; OSC_ort_kd = std::sqrt(OSC_ort_kp);
+    elb_kp = 100; elb_kd = std::sqrt(elb_kp);
+    jnt_damp = -15.0;
+    ID_kp = 35; ID_kd = std::sqrt(ID_kp)*2.5;
+    PD_kp = 35; PD_kd = sqrt(PD_kp)*2.5;
     
     //traj_duration = 1.0;
     _count = 0;
@@ -178,13 +217,13 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
         //Creat robot model and update it  
         //createRobot("/home/hp/Documents/catkin_ws/src/nonprehensile-object-transp/models/lbr_iiwa/lbr_iiwa_description/urdf/lbr_iiwa_ee.urdf");
         auto start_ini = high_resolution_clock::now();  
-        
+        ctrlMode = "HOLD";
         Extract_data();
         update_robotModel();
         
         
         // Add EndEffector
-        Vector3d pos_offset(0.0,0.0,0.016);
+        Vector3d pos_offset(0.0,0.0,0.0507); // 0.016
         addEndEff(pos_offset);
         
         KDL::Frame ee_Frame = rob_mod->getEEFrame();    
@@ -197,9 +236,16 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
         
         
         // Relative object target pos
-        Vector3d rel_target_pos(0.0,0.0,0.0);
-        rel_target_pos = target_cmd;
-        set_TargetPos(rel_target_pos);
+        if(traj_type == "Single")
+        {
+            Vector3d rel_target_pos(0.0,0.0,0.0);
+            rel_target_pos = target_cmd;
+            set_TargetPos(rel_target_pos);
+        }
+        else
+        {
+            set_TargetKnots();   
+        }
         
         // Activate Adaptive Tilting
         /*#if ADAPTIVE_TILT
@@ -217,6 +263,13 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
         auto duration_ini = duration_cast<microseconds>(stop_ini-start_ini);
         std::cout<<"initialization time: "<<duration_ini.count()<<" microseconds"<<std::endl;
     }
+    
+    // Activate Adaptive tilting
+    #if ADAPTIVE_TILT
+    ENABLE_TILT = true;
+    #else
+    ENABLE_TILT = false;
+    #endif
     
     if(!traj_plan_ready)
     {
@@ -274,27 +327,27 @@ void LBRNonPrehensileOSCClient::command()
 {
     LBRClient::command();
     auto start1 = high_resolution_clock::now();
-    
+    update_time();
     if(ROB_MOVE)
     {
-        update_time();
+        
         Extract_data();
         update_robotModel();
         
         // Extract desired pose
         get_desPose_quintic_dt(traj_duration,t);
         
-        if(ROB_MOVE)
-        {
+        //if(ROB_MOVE)
+        //{
             #if USE_OSC_CTRL
             compute_Tau("OSC_CTRL");
             #endif
-        }
+        /*}
         else
         {
             //double hold_kp = 50, hold_kd = 0.25*sqrt(hold_kp);
             jointPD_Tau();
-        }
+        }*/
         
         #if USE_ID_CTRL
         //double Kp = 50.0, Kd = sqrt(Kp);
@@ -316,7 +369,10 @@ void LBRNonPrehensileOSCClient::command()
         if(ROB_MOVE)
             pub_Tau("track"); 
         else
+        {
+            jointPD_Tau();
             pub_Tau("hold");
+        }
         
     }
     else
@@ -325,6 +381,8 @@ void LBRNonPrehensileOSCClient::command()
         jointPD_Tau();
         pub_Tau("hold");              
         Extract_data();
+        update_robotModel();
+        get_ObjState2();
     }
     
     //double jointPos[LBRState::NUMBER_OF_JOINTS];
@@ -335,7 +393,8 @@ void LBRNonPrehensileOSCClient::command()
     auto duration1 = duration_cast<microseconds>(stop1-start1);
     //std::cout<<"total time: "<<duration1.count()<<" microseconds"<<std::endl;
     exec_time = duration1.count();
-    log_robotState(logFileName);
+    if(record_data=="true")
+        log_robotState(logFileName);
     
 }
 //******************************************************************************
@@ -448,10 +507,10 @@ void LBRNonPrehensileOSCClient::createObject()
     std::cout<<"object inertia: "<<obj_inertia<<std::endl;
     
     std::vector<KDL::Frame> contacts(4);
-    contacts.at(0).p = KDL::Vector(-0.02, 0.02,-0.02);
-    contacts.at(1).p = KDL::Vector(0.02, 0.02,-0.02);
-    contacts.at(2).p = KDL::Vector(0.02,-0.02,-0.02);
-    contacts.at(3).p = KDL::Vector(-0.02,-0.02,-0.02);
+    contacts.at(0).p = KDL::Vector(-0.03, 0.03,-0.035);
+    contacts.at(1).p = KDL::Vector(0.03, 0.03,-0.035);
+    contacts.at(2).p = KDL::Vector(0.03,-0.03,-0.035);
+    contacts.at(3).p = KDL::Vector(-0.03,-0.03,-0.035);
     obj_mod = new KDLObject(obj_mass, obj_inertia, contacts, f_coeff);
     std::cout << toEigen(obj_mod->getFrame().M) << std::endl;
     //KDL::Wrench Fb(obj_mod->getFrame().M.Inverse()*KDL::Vector(0,0,9.81*obj_mass), KDL::Vector(0,0,0));
@@ -506,13 +565,40 @@ bool LBRNonPrehensileOSCClient::get_ObjState(Eigen::Matrix<double,5,6> &_obj_dat
 }
 
 //******************************************************************************
+bool LBRNonPrehensileOSCClient::get_ObjState2()
+{
+    KDL::Frame objF = obj_mod->getFrame();
+    KDL::Rotation objR = objF.M;
+    double r = 0.0, p = 0.0, y = 0.0;
+    objR.GetRPY(r,p,y);
+    
+    KDL::Twist objTwist_s = obj_mod->getSpatialVelocity();
+    Eigen::Matrix<double, 6, 1> obj_velV; 
+    obj_velV = toEigen(objTwist_s);
+    s_linVel_norm = obj_velV.head(3).norm();
+    s_angVel_norm = obj_velV.tail(3).norm();
+    
+    objDataStruct->pose << toEigen(objF.p),r,p,y;
+    objDataStruct->twist = obj_velV;
+    objDataStruct->des_pose = pose_d;
+    objDataStruct->des_twist = twist_d;
+    objDataStruct->des_acc = acc_d;
+    
+    return 1;    
+}
+
+
+//******************************************************************************
 bool LBRNonPrehensileOSCClient::get_ObjDynProp(double &_obj_mass, Matrix3d &_obj_inertia)
 {
     // Object dynamic properties taken from Mario's TRO paper
     _obj_mass = 0.38;
-    _obj_inertia << 4.096e-4,1e-6,1e-6,
-    1e-6,4.096e-4,1e-6,
-    1e-6,1e-6,4.096e-4;
+    /*_obj_inertia << 4.096e-4,1e-6,1e-6,
+     *    1e-6,4.096e-4,1e-6,
+     *    1e-6,1e-6,4.096e-4;*/
+    _obj_inertia << 2.79e-4,0.0,0.0,
+    0.0,2.78e-4,0.0,
+    0.0,0.0,2.35e-4;
     
     std::cout << "Object mass: " << _obj_mass << std::endl;
     std::cout << "Object inertia: " << std::endl << _obj_inertia << std::endl;
@@ -544,6 +630,37 @@ void LBRNonPrehensileOSCClient::set_TargetPos(Vector3d &_rel_tgt_pos)
     obj_target_pos << init_cart_pose.p.x()+_rel_tgt_pos(0), init_cart_pose.p.y()+_rel_tgt_pos(1), init_cart_pose.p.z()+_rel_tgt_pos(2);
     std::cout<<"target pos: "<<obj_target_pos.transpose()<<std::endl;
     end_block("set_TargetPos");
+}
+
+//******************************************************************************
+void LBRNonPrehensileOSCClient::set_TargetKnots()
+{
+    Vector3d tempPos(0.0,0.0,0.0);
+    
+    pos_knots.clear();
+    vel_knots.clear();
+    acc_knots.clear();
+    
+    // Initial Object Frame
+    KDL::Frame init_cart_pose = obj_mod->getFrame();
+    obj_initial_pos << init_cart_pose.p.x(), init_cart_pose.p.y(), init_cart_pose.p.z(); 
+    
+    for(unsigned int ii=0; ii<rel_tgt_knots.size(); ii++)
+    {
+        if(ii == 0)
+            pos_knots.push_back(obj_initial_pos + rel_tgt_knots[ii]);
+        else
+            pos_knots.push_back(pos_knots[ii-1] + rel_tgt_knots[ii]);
+    }
+    ROB_MOVE = true;
+    TRAJ_ENABLED = true;
+    
+    std::cout<<"Absolute target pos (Multiple traj): "<<std::endl;
+    for(unsigned int ii=0; ii<pos_knots.size(); ii++)
+    {
+        std::cout<<"pos_"<<ii<<": "<<pos_knots[ii].transpose()<<std::endl;   
+    }
+    
 }
 
 //******************************************************************************
@@ -655,12 +772,12 @@ void LBRNonPrehensileOSCClient::get_desPose_quintic_dt(double &_traj_duration, d
          *        std::cout<<"acc: "<<acc_d.transpose()<<std::endl;*/
         
     }
-    else if((_t > traj_duration) && (_t < 1.15*traj_duration))
+    else if((_t > traj_duration) && (_t < 1.1*traj_duration))
     {
         twist_d.setZero();
         acc_d.setZero();
     }
-    else if(_t > 1.15*traj_duration && s_linVel_norm<0.02 && s_angVel_norm<0.02)
+    else if(_t > 1.1*traj_duration && s_linVel_norm<0.02 && s_angVel_norm<0.02)  // 0.1, 0.3
     {
         //std::cout<<"stops robot motion !!!"<<std::endl;
         traj_plan_ready = false;
@@ -692,14 +809,15 @@ void LBRNonPrehensileOSCClient::plan_quintic_ort_traj(std::vector<Eigen::Vector3
         sInd = jj*2;
         eInd = (jj*2)+1;
         // initial acc/deacc
-        
-        eul_B(0) = compute_tilting_angle(_acc_knot[sInd](1),"y"); // tilting about X-axis for acc_y
-        eul_B(1) = compute_tilting_angle(_acc_knot[sInd](0),"x"); // tilting about Y-axis for acc_x
-        
-        
-        eul_C(0) = compute_tilting_angle(_acc_knot[eInd](1),"y"); // tilting about
-        eul_C(1) = compute_tilting_angle(_acc_knot[eInd](0),"x");
-        
+        if(ENABLE_TILT)
+        {
+            eul_B(0) = compute_tilting_angle(_acc_knot[sInd](1),"y"); // tilting about X-axis for acc_y
+            eul_B(1) = compute_tilting_angle(_acc_knot[sInd](0),"x"); // tilting about Y-axis for acc_x
+            
+            
+            eul_C(0) = compute_tilting_angle(_acc_knot[eInd](1),"y"); // tilting about
+            eul_C(1) = compute_tilting_angle(_acc_knot[eInd](0),"x");
+        }
         std::cout<<"eul_B: "<<eul_B.transpose()<<std::endl;
         std::cout<<"eul_C: "<<eul_C.transpose()<<std::endl;
         
@@ -767,15 +885,16 @@ void LBRNonPrehensileOSCClient::compute_Tau(const char *ctrl_type)
     controller_type = ctrl_type;
     //auto start = high_resolution_clock::now();
     if(controller_type=="OSC_CTRL")
-    {          
+    {        
         tau.setZero();
-        tau = robCtrlr->oscCtrl(pose_d,twist_d,acc_d,OSC_kp,OSC_kd,dt,obj_data,lambda);
+        tau = robCtrlr->oscCtrl(pose_d,twist_d,acc_d,q_des,qd_des,OSC_kp,OSC_kd,dt,
+                                OSC_ort_kp,OSC_ort_kd,jnt_damp,elb_kp,elb_kd,obj_data,lambda,QP_OPTIMIZE);                    
     }
     else if(controller_type=="ID_CTRL")
     {
         //std::cout<<"Using inverse dynamics control !!!"<<std::endl;
         tau.setZero();
-        tau = robCtrlr->idCntr(des_pose, des_cart_vel, des_cart_acc, ID_kp, ID_kd,dt,JOINT_POS);
+        tau = robCtrlr->idCntr(des_pose, des_cart_vel, des_cart_acc,q_des,qd_des,ID_kp, ID_kd,dt,JOINT_POS);
     }
     else
         std::cout<<"No valid controller selected !!!"<<std::endl;
@@ -808,22 +927,27 @@ void LBRNonPrehensileOSCClient::pub_Tau(const char *ctrl_mode)
     Vector7d _qd_meas;
     _qd_meas.setZero();
     _qd_meas << qd_meas[0], qd_meas[1], qd_meas[2], qd_meas[3], qd_meas[4], qd_meas[5], qd_meas[6];
-    fric_tau.setZero();
-    fric_tau = rob_mod->getFrictionTau(_qd_meas);
+    
+    // Friction tau is computed inside the OSC_ctrl routine with the desired jVel (kdl_control class)
+    /*fric_tau.setZero();
+     *    fric_tau = rob_mod->getFrictionTau(_qd_meas);*/
     
     // Set torques
     if(tau_mode=="track")
     {
+        ctrlMode = "TRACK";
         for(unsigned int j=0; j<n_dof; j++)
-            tau_ctrl[j] = tau[j] + fric_tau(j);
+            tau_ctrl[j] = tau[j];
     }
     else if(tau_mode=="hold")
     {
+        ctrlMode = "HOLD";
         for(unsigned int j=0; j<n_dof; j++)
             tau_ctrl[j]= tau[j] + pd_tau[j];
     }
     else if(tau_mode=="check")
     {
+        ctrlMode = "CHECK";
         jointPD_Tau();
         for(unsigned int j=0; j<n_dof; j++)
             tau_ctrl[j]= pd_tau[j];    
@@ -839,7 +963,17 @@ void LBRNonPrehensileOSCClient::pub_Tau(const char *ctrl_mode)
         tau_ctrl[j] = valid_tau(j);
     
     // Publish
-    robotCommand().setJointPosition(q_meas);
+    if(tau_mode == "track")
+        robotCommand().setJointPosition(q_meas);
+    else if(tau_mode == "hold")
+    {
+        double q_fix[LBRState::NUMBER_OF_JOINTS];
+        for(unsigned int j=0; j<n_dof; j++)
+            q_fix[j] = q_final(j);
+        robotCommand().setJointPosition(q_fix);
+    }
+    else
+        robotCommand().setJointPosition(q_meas);
     
     //double jointPos[LBRState::NUMBER_OF_JOINTS];
     //memcpy(jointPos, robotState().getIpoJointPosition(), LBRState::NUMBER_OF_JOINTS * sizeof(double));
@@ -868,9 +1002,13 @@ void LBRNonPrehensileOSCClient::log_robotState(const std::string &log_filename)
     // Joint data
     data_file << "time: "<<t<< "\n";
     data_file << "exec_t: "<<exec_time<<"\n";
+    data_file << "CTRL_MODE: "<<ctrlMode<<"\n";
     data_file << "q: "<< jointPos[0] << " " << jointPos[1] << " " << jointPos[2] << " " << jointPos[3] << " " << jointPos[4] << " " << jointPos[5] << " " << jointPos[6] << "\n";
     data_file << "qd: "<< qd_meas[0] << " " << qd_meas[1] << " " << qd_meas[2] << " " << qd_meas[3] << " " << qd_meas[4] << " " << qd_meas[5] <<
     " " << qd_meas[6] << "\n";
+    data_file << "q_final: "<<q_final.transpose()<< "\n";
+    data_file << "q_des: "<<q_des.transpose()<<"\n";
+    data_file << "qd_des: "<<qd_des.transpose()<<"\n";
     data_file << "tau_cmd: " <<jointTorques_cmd[0] << " " << jointTorques_cmd[1] << " " << jointTorques_cmd[2] << " " << jointTorques_cmd[3] << " " << jointTorques_cmd[4] << " " << jointTorques_cmd[5] << " " << jointTorques_cmd[6] << "\n";
     data_file << "tau_meas: "<< jointTorques_meas[0] << " " << jointTorques_meas[1] << " " << jointTorques_meas[2] << " " << jointTorques_meas[3] << " " << jointTorques_meas[4] << " " << jointTorques_meas[5] << " " << jointTorques_meas[6] << "\n";
     data_file << "tau_ctrl: " << tau_ctrl[0] <<" "<< tau_ctrl[1] << " "<< tau_ctrl[2] << " " <<tau_ctrl[3]<<" "<<tau_ctrl[4]<<" "<<tau_ctrl[5]<<" "<<tau_ctrl[6]<<std::endl;
@@ -887,8 +1025,9 @@ void LBRNonPrehensileOSCClient::log_robotState(const std::string &log_filename)
     data_file << "b_Fb: " << objDataStruct->b_Fb.transpose() << "\n";
     data_file << "b_Fb_opt: " << objDataStruct->b_Fb_opt.transpose() << "\n";
     data_file << "Lambda: " << objDataStruct->lambda.transpose() << "\n";
-    
-    
+    data_file << "linVel_norm: " << s_linVel_norm << "\n";
+    data_file << "angVel_norm: " << s_angVel_norm << "\n";
+    data_file <<"/************************************************************************************************************/"<<"\n";
     data_file.close();
 }
 
@@ -954,6 +1093,7 @@ void LBRNonPrehensileOSCClient::read_controlConfigFile(const char* filename)
 {
     std::ifstream ifs(filename);
     std::string tempstr, storeStr;
+    Eigen::Vector3d tempV;
     double tempint;
     char delimiter;
     bool data_store = false;
@@ -975,13 +1115,18 @@ void LBRNonPrehensileOSCClient::read_controlConfigFile(const char* filename)
             {
                 if(storeStr == "dt:")
                     dt = tempint;
-                else if(storeStr == "trajDuration:")
-                    traj_duration = tempint;
                 else if(storeStr == "fricCoeff:")
                     f_coeff = tempint;
+                else if(storeStr == "trajDuration:")
+                {
+                    if(traj_type == "Single")
+                        traj_duration = tempint;
+                    else
+                        time_knots.push_back(tempint);
+                }
                 else if(storeStr == "Target:")
                 {
-                    target_cmd(count) = tempint;
+                    tempV(count) = tempint;
                     count++;
                 }
                 
@@ -990,12 +1135,41 @@ void LBRNonPrehensileOSCClient::read_controlConfigFile(const char* filename)
             
             if(storeStr == "trajType:")
                 traj_type = tempstr;
+            else if(storeStr == "objType:")
+                obj_type = tempstr;
             else if(storeStr == "logFileName:")
-                    logFileName = tempstr;
+                logFileName = tempstr;
+            else if(storeStr == "recordData:")
+                record_data = tempstr;
             
-            data_store = false;
+            if(storeStr == "Target:")
+            {
+                if(traj_type == "Single")
+                    target_cmd = tempV;
+                else if(traj_type == "Multiple")
+                    rel_tgt_knots.push_back(tempV);
+            }
+            
+            /*if((storeStr == "dt:")||(storeStr == "fricCoeff:")||(storeStr == "trajType:")||(storeStr == "trajDuration:")||(storeStr == "logFileName:"))
+                data_store = false;*/
+            if(storeStr == "Target:")
+            {
+                if(traj_type == "Multiple")
+                {
+                    if(rel_tgt_knots.size() == time_knots.size())
+                        data_store = false;
+                }
+                else
+                {
+                    data_store = false;
+                }
+            }
+            else
+            {
+             data_store = false;   
+            }
         }
-        
+        count = 0;
     }
 }
 

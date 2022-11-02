@@ -99,7 +99,7 @@ int main (int argc, char** argv)
    //unsigned int jointMask = (argc >= 4) ? (unsigned int)atoi(argv[3]) : DEFAULT_JOINTMASK;
    double frequency = (argc >= 4) ? atof(argv[3]) : DEFAULT_FREQUENCY;
    //double filterCoeff = (argc >= 5) ? atof(argv[4]) : DEFAULT_FILTER_COEFFICIENT;
-   double q0[7] = {0, 1.57, -1.57, -1.2, 1.57, -1.57, -0.37}; 
+   double q0[7] = {0, 1.57, -1.57, -1.2, 1.57, -1.57, -0.2618}; 
 
    /***************************************************************************/
    /*                                                                         */
