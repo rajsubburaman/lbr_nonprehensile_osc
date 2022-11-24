@@ -162,12 +162,12 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
     safety_factor = 0.95;
     g = 9.81;
     
-    OSC_kp = 25; OSC_kd = std::sqrt(OSC_kp)*2.5;
-    OSC_ort_kp = 150; OSC_ort_kd = std::sqrt(OSC_ort_kp);
-    elb_kp = 100; elb_kd = std::sqrt(elb_kp);
-    jnt_damp = -15.0;
-    ID_kp = 35; ID_kd = std::sqrt(ID_kp)*2.5;
-    PD_kp = 35; PD_kd = sqrt(PD_kp)*2.5;
+    OSC_kp = 30; OSC_kd = std::sqrt(OSC_kp)*2.0;
+    OSC_ort_kp = 380; OSC_ort_kd = std::sqrt(OSC_ort_kp)*2.0;  // 400,2.0 for y
+    elb_kp = 5; elb_kd = std::sqrt(elb_kp);
+    jnt_damp = -2.5;
+    ID_kp = 35; ID_kd = std::sqrt(ID_kp)*2.0;
+    PD_kp = 35; PD_kd = sqrt(PD_kp)*2.0;
     
     //traj_duration = 1.0;
     _count = 0;
@@ -193,9 +193,11 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
     log_loc = "/home/hp/Documents/PostDoc_PRISMA/FastRobotInterface/apps/LBRNonPrehensileOSC/data/";
     //logFileName = log_loc + "nonprehensileID_05_025_201022.txt";
     logFileName = log_loc + logFileName;
-    //data_file.open(logFileName);
-    //data_file.close();
-    
+    if(record_data == "true")
+    {
+        data_file.open(logFileName);
+        data_file.close();
+    }
     KDL::Tree robot_tree;
     std::string urdf_file;
     urdf_file = "/home/hp/Documents/catkin_ws/src/nonprehensile-object-transp/models/lbr_iiwa7/lbr_iiwa7_description/urdf/lbr_iiwa7.urdf";
@@ -772,7 +774,29 @@ void LBRNonPrehensileOSCClient::get_desPose_quintic_dt(double &_traj_duration, d
          *        std::cout<<"acc: "<<acc_d.transpose()<<std::endl;*/
         
     }
-    else if((_t > traj_duration) && (_t < 1.1*traj_duration))
+    else if((_t > traj_duration)&&((s_linVel_norm>0.02)||(s_angVel_norm>0.02)))
+    {
+        quintic_traj->interp_quintic_traj(traj_duration,pos_dt,vel_dt,acc_dt);
+        des_pose.p = toKDL(pos_dt);
+        des_cart_vel = KDL::Twist(toKDL(vel_dt),KDL::Vector::Zero());
+        des_cart_acc = KDL::Twist(toKDL(acc_dt),KDL::Vector::Zero());
+        
+        pose_d.head(3) = pos_dt;
+        twist_d.head(3) = vel_dt;
+        acc_d.head(3) = acc_dt;
+        interp_quintic_ort_traj(traj_duration, dt);
+        pose_d.tail(3) = eul_k_p1;
+        twist_d.tail(3) = w_k_p1;
+        acc_d.tail(3) = wd_k_p1;
+        
+    }
+    else
+    {
+        std::cout<<"stops robot motion !!!"<<std::endl;
+        traj_plan_ready = false;
+        ROB_MOVE = false;        
+    }
+    /*else if((_t > traj_duration) && (_t < 1.1*traj_duration))
     {
         twist_d.setZero();
         acc_d.setZero();
@@ -782,7 +806,7 @@ void LBRNonPrehensileOSCClient::get_desPose_quintic_dt(double &_traj_duration, d
         //std::cout<<"stops robot motion !!!"<<std::endl;
         traj_plan_ready = false;
         ROB_MOVE = false;
-    }
+    }*/
     
     // Store the joint position for pd_tau computation
     for (unsigned int j=0; j<n_dof; j++)
