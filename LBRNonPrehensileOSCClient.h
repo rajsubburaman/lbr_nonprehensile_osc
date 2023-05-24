@@ -179,6 +179,8 @@ public:
     
     void interp_quintic_ort_traj(double &_t, double &_dt);
     
+    void interp_quintic_arc_traj(double &_t, double &_dt);
+    
     void initialize_controller();
     
     void compute_Tau(const char *ctrl_type);
@@ -221,6 +223,7 @@ private:
     KDLController *robCtrlr;
     QuinticPlanner *quintic_traj;
     QuatQuinticPlan *ort_quintic_traj;
+    ArcQuinticPlan *quintic_arc_traj;
     
     lbr7_limits *robLimits;
     log_data *objDataStruct;
@@ -233,7 +236,7 @@ private:
     double dt,t1,t2,t;
     double ini_time, final_time, current_time, exec_time;
     double poly_a, poly_b, poly_c;
-    double obj_mass, s_linVel_norm, s_angVel_norm;
+    double obj_mass, s_linVel_norm, s_angVel_norm, s_linPos_norm, s_linOrt_norm;
     double f_coeff, quat_h, g;
     double _freqHz, traj_duration, safety_factor; 
     double OSC_kp, OSC_kd, OSC_ort_kp, OSC_ort_kd, elb_kp, elb_kd, jnt_damp, ID_kp, ID_kd, PD_kp, PD_kd; 
@@ -255,6 +258,7 @@ private:
     std::vector<Eigen::Vector3d> vel_knots;
     std::vector<Eigen::Vector3d> acc_knots;
     std::vector<Eigen::Vector3d> rel_tgt_knots;
+    std::vector<Eigen::Vector3d> arcAng_knots;
     std::vector<double> time_knots;
     
     std::ofstream data_file;

@@ -84,10 +84,10 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
     printf("LBRNonPrehensileOSCClient initialized:\n"
     "\tfrequency (Hz): %f\n",
            freqHz);
-
+    
     obj_initial_pos << 0.0,0.0,0.0; // initial pose should be updated with actual value
     obj_target_pos << 0.0,0.0,0.0;
-    obj_ee_off << 0.0,0.11,0.035; // offset position wrt endEffector
+    obj_ee_off << 0.0,0.095,0.04; // offset position wrt endEffector
     
     q_ini << q0[0],q0[1],q0[2],q0[3],q0[4],q0[5],q0[6];
     
@@ -109,12 +109,20 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
         std::cout<<"trajDuration: "<<traj_duration<<std::endl;
         std::cout<<"target_cmd: "<<target_cmd.transpose()<<std::endl;
     }
-    else
+    else if(traj_type == "Multiple")
     {
         for(unsigned int i=0; i<time_knots.size(); i++)
         {
             std::cout<<"t_"<<i<<": "<<time_knots[i]<<std::endl;
             std::cout<<"rel_cmd "<<": "<<rel_tgt_knots[i].transpose()<<std::endl;
+        }
+    }
+    else if(traj_type == "Arc")
+    {
+        for(unsigned int i=0; i<time_knots.size(); i++)
+        {
+            std::cout<<"t_"<<i<<": "<<time_knots[i]<<std::endl;
+            std::cout<<"ang_knots "<<": "<<arcAng_knots[i].transpose()<<std::endl;
         }
     }
     std::cout<<"log_filename: "<<logFileName<<std::endl;
@@ -162,7 +170,7 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
     safety_factor = 0.95;
     g = 9.81;
     
-    OSC_kp = 30; OSC_kd = std::sqrt(OSC_kp)*2.0;
+    OSC_kp = 35; OSC_kd = std::sqrt(OSC_kp)*2.0;
     OSC_ort_kp = 380; OSC_ort_kd = std::sqrt(OSC_ort_kp)*2.0;  // 400,2.0 for y
     elb_kp = 5; elb_kd = std::sqrt(elb_kp);
     jnt_damp = -2.5;
@@ -178,7 +186,7 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
     robLimits = new lbr7_limits;
     robLimits->tau << 176, 176, 110, 110, 110, 40, 40;
     robLimits->jPos << 2.9671, 2.0944, 2.9671, 2.0944, 2.9671, 2.0944, 3.0543;
-    robLimits->jVel << 1.7104, 1.7104, 1.7453, 2.2689, 2.4435, 3.1416, 3.1416;
+    robLimits->jVel << 1.9104, 1.9104, 1.9453, 2.2689, 2.4435, 3.1416, 3.1416;
     
     // Object data structure
     objDataStruct = new log_data;
@@ -249,12 +257,6 @@ LBRNonPrehensileOSCClient::LBRNonPrehensileOSCClient(double freqHz, double *q0)
             set_TargetKnots();   
         }
         
-        // Activate Adaptive Tilting
-        /*#if ADAPTIVE_TILT
-         *      bool tilt_enabler = true;
-         *     #else
-         *      bool tilt_enabler = false;
-         *     #endif*/
         
         initialize_controller(); 
         
@@ -341,15 +343,15 @@ void LBRNonPrehensileOSCClient::command()
         
         //if(ROB_MOVE)
         //{
-            #if USE_OSC_CTRL
-            compute_Tau("OSC_CTRL");
-            #endif
+        #if USE_OSC_CTRL
+        compute_Tau("OSC_CTRL");
+        #endif
         /*}
-        else
-        {
-            //double hold_kp = 50, hold_kd = 0.25*sqrt(hold_kp);
-            jointPD_Tau();
-        }*/
+         *        else
+         *        {
+         *            //double hold_kp = 50, hold_kd = 0.25*sqrt(hold_kp);
+         *            jointPD_Tau();
+    }*/
         
         #if USE_ID_CTRL
         //double Kp = 50.0, Kd = sqrt(Kp);
@@ -580,6 +582,14 @@ bool LBRNonPrehensileOSCClient::get_ObjState2()
     s_linVel_norm = obj_velV.head(3).norm();
     s_angVel_norm = obj_velV.tail(3).norm();
     
+    Eigen::Matrix<double, 6, 1> cur_pose;
+    cur_pose << toEigen(objF.p), rotMtoEigen(objR);
+    
+    Eigen::Matrix<double, 6,1> pose_err, twist_err;
+    compute_pos_ort_errors(pose_d,twist_d,cur_pose,obj_velV,pose_err,twist_err);
+    s_linPos_norm = pose_err.head(3).norm();
+    s_linOrt_norm = pose_err.tail(3).norm();
+    
     objDataStruct->pose << toEigen(objF.p),r,p,y;
     objDataStruct->twist = obj_velV;
     objDataStruct->des_pose = pose_d;
@@ -647,21 +657,25 @@ void LBRNonPrehensileOSCClient::set_TargetKnots()
     KDL::Frame init_cart_pose = obj_mod->getFrame();
     obj_initial_pos << init_cart_pose.p.x(), init_cart_pose.p.y(), init_cart_pose.p.z(); 
     
-    for(unsigned int ii=0; ii<rel_tgt_knots.size(); ii++)
+    if(traj_type == "Multiple")
     {
-        if(ii == 0)
-            pos_knots.push_back(obj_initial_pos + rel_tgt_knots[ii]);
-        else
-            pos_knots.push_back(pos_knots[ii-1] + rel_tgt_knots[ii]);
+        for(unsigned int ii=0; ii<rel_tgt_knots.size(); ii++)
+        {
+            if(ii == 0)
+                pos_knots.push_back(obj_initial_pos + rel_tgt_knots[ii]);
+            else
+                pos_knots.push_back(pos_knots[ii-1] + rel_tgt_knots[ii]);
+        }
+        
+        std::cout<<"Absolute target pos (Multiple traj): "<<std::endl;
+        for(unsigned int ii=0; ii<pos_knots.size(); ii++)
+        {
+            std::cout<<"pos_"<<ii<<": "<<pos_knots[ii].transpose()<<std::endl;   
+        }
+        
     }
     ROB_MOVE = true;
     TRAJ_ENABLED = true;
-    
-    std::cout<<"Absolute target pos (Multiple traj): "<<std::endl;
-    for(unsigned int ii=0; ii<pos_knots.size(); ii++)
-    {
-        std::cout<<"pos_"<<ii<<": "<<pos_knots[ii].transpose()<<std::endl;   
-    }
     
 }
 
@@ -671,6 +685,11 @@ void LBRNonPrehensileOSCClient::plan_quintic_traj(double &_traj_duration)
     start_block("plan_quintic_traj");
     unsigned int n_traj;
     quintic_traj = new QuinticPlanner();
+    
+    
+    std::vector<Eigen::Vector3d>acc_limits;
+    std::vector<Eigen::Vector3d>time_limits;
+    
     if(!TRAJ_ENABLED)
     {
         std::vector<double> t_vec = {0.0, _traj_duration};
@@ -688,36 +707,80 @@ void LBRNonPrehensileOSCClient::plan_quintic_traj(double &_traj_duration)
         //         }
         
         quintic_traj->init_quintic_traj_gen(t_vec,posV,velV,accV);
+        quintic_traj->get_acc_limits(acc_limits, time_limits);
     }
     else
     {
-        vel_knots.clear();
-        acc_knots.clear();
-        n_traj = time_knots.size() - 1;
-        Eigen::Vector3d zeroV(0.0,0.0,0.0);
-        for(unsigned int jj=0; jj<time_knots.size(); jj++)
+        if(traj_type == "Arc")
         {
-            //          if(jj < n_traj)
-            //              vel_knots.push_back((pos_knots[jj+1] - pos_knots[jj])/5.0);
-            //          else
-            vel_knots.push_back(zeroV);
-            acc_knots.push_back(zeroV);
+            quintic_arc_traj = new ArcQuinticPlan();
+            unsigned int n_traj;
+            n_traj = time_knots.size()-1;
+            Eigen::Vector3d arc_center(obj_initial_pos(0)*0.0,obj_initial_pos(1)*0.0,obj_initial_pos(2));
+            quintic_arc_traj->create_arc_plan_struct(n_traj,obj_initial_pos,arc_center);
+            
+            Eigen::Vector3d eul_B(0.0,0.0,0.0), eul_C(0.0,0.0,0.0);
+            Vector4d q0(1.0,0.0,0.0,0.0);
+            Eigen::Vector3d zeroV(0.0,0.0,0.0);
+            std::vector<Vector4d>quat_knots;
+            std::vector<Eigen::Vector3d> w_limits, al_limits;
+            w_limits.push_back(zeroV);
+            al_limits.push_back(zeroV);
+            
+            quat_knots.push_back(q0);
+            Vector4d axisAng(0.0,0.0,0.0,0.0);
+            Eigen::Vector3d axis(0.0,0.0,0.0);
+            for(unsigned int jj=0; jj<=n_traj; jj++)
+            {   
+                axisAng.setZero();
+                axis.setZero();
+                if(jj<n_traj)
+                {
+                    axisAng = euler_to_axisAng(arcAng_knots[jj+1]);
+                    axis = axisAng.segment(0,3);
+                    std::cout<<"axis :"<<axis.transpose()<<std::endl;
+                    std::cout<<"axisAngle :"<<axisAng(3)<<std::endl;
+                    quat_knots.push_back(axisAng_to_quat(axis,axisAng(3)));
+                    //quat_knots.push_back(euler_to_quat(arcAng_knots[jj+1]));                
+                    if(jj<n_traj-1)
+                    {
+                        w_limits.push_back((axisAng(3))*axis);
+                        al_limits.push_back(axisAng(3)*axis);
+                    }
+                    else
+                    {
+                        w_limits.push_back(zeroV);
+                        al_limits.push_back(zeroV);
+                    }
+                    al_limits.push_back(zeroV);
+                }                    
+                
+                std::cout<<"time_knots["<<jj<<"] :"<<time_knots[jj]<<std::endl;
+            }
+            double arc_dt = 0.02;
+            quintic_arc_traj->arc_plan_init(arc_dt,quat_knots,time_knots,w_limits,al_limits);
+            quintic_arc_traj->get_arc_acc_limits(acc_limits,time_limits);
         }
-        quintic_traj->init_quintic_traj_gen(time_knots,pos_knots,vel_knots,acc_knots);
+        else if(traj_type == "Multiple")
+        {
+            
+            vel_knots.clear();
+            acc_knots.clear();
+            n_traj = time_knots.size() - 1;
+            Eigen::Vector3d zeroV(0.0,0.0,0.0);
+            for(unsigned int jj=0; jj<time_knots.size(); jj++)
+            {
+                //          if(jj < n_traj)
+                //              vel_knots.push_back((pos_knots[jj+1] - pos_knots[jj])/5.0);
+                //          else
+                vel_knots.push_back(zeroV);
+                acc_knots.push_back(zeroV);
+            }
+            quintic_traj->init_quintic_traj_gen(time_knots,pos_knots,vel_knots,acc_knots);
+            quintic_traj->get_acc_limits(acc_limits, time_limits);
+        }
     }
     
-    std::vector<Eigen::Vector3d>acc_limits;
-    std::vector<Eigen::Vector3d>time_limits;
-    
-    quintic_traj->get_acc_limits(acc_limits, time_limits);
-    /*for(unsigned int ii=0; ii<acc_limits.size(); ii++)
-     *    {
-     *        std::cout<<"acc "<<ii<<" :"<<acc_limits[ii].transpose()<<std::endl;
-}
-for(unsigned int ii=0; ii<time_limits.size(); ii++)
-{
-std::cout<<"time "<<ii<<" :"<<time_limits[ii].transpose()<<std::endl;
-}*/
     plan_quintic_ort_traj(acc_limits, time_limits);
     traj_plan_ready = true;
     
@@ -751,23 +814,33 @@ void LBRNonPrehensileOSCClient::get_desPose_quintic_dt(double &_traj_duration, d
     
     if(_t <= traj_duration)
     {
-        quintic_traj->interp_quintic_traj(_t,pos_dt,vel_dt,acc_dt);
-        des_pose.p = toKDL(pos_dt);
-        des_cart_vel = KDL::Twist(toKDL(vel_dt),KDL::Vector::Zero());
-        des_cart_acc = KDL::Twist(toKDL(acc_dt),KDL::Vector::Zero());
-        
-        //         std::cout<<"des pos: "<<pos_dt.transpose()<<std::endl;
-        //         std::cout<<"des vel: "<<vel_dt.transpose()<<std::endl;
-        //         std::cout<<"des acc: "<<acc_dt.transpose()<<std::endl;
-        
-        pose_d.head(3) = pos_dt;
-        twist_d.head(3) = vel_dt;
-        acc_d.head(3) = acc_dt;
-        interp_quintic_ort_traj(_t, dt);
-        pose_d.tail(3) = eul_k_p1;
-        twist_d.tail(3) = w_k_p1;
-        acc_d.tail(3) = wd_k_p1;
-        
+        if((traj_type == "Single") || (traj_type == "Multiple"))
+        {
+            quintic_traj->interp_quintic_traj(_t,pos_dt,vel_dt,acc_dt);
+            des_pose.p = toKDL(pos_dt);
+            des_cart_vel = KDL::Twist(toKDL(vel_dt),KDL::Vector::Zero());
+            des_cart_acc = KDL::Twist(toKDL(acc_dt),KDL::Vector::Zero());
+            
+            //         std::cout<<"des pos: "<<pos_dt.transpose()<<std::endl;
+            //         std::cout<<"des vel: "<<vel_dt.transpose()<<std::endl;
+            //         std::cout<<"des acc: "<<acc_dt.transpose()<<std::endl;
+            
+            pose_d.head(3) = pos_dt;
+            twist_d.head(3) = vel_dt;
+            acc_d.head(3) = acc_dt;
+            interp_quintic_ort_traj(_t, dt);
+            pose_d.tail(3) = eul_k_p1;
+            twist_d.tail(3) = w_k_p1;
+            acc_d.tail(3) = wd_k_p1;
+        }
+        else if(traj_type == "Arc")
+        {
+            interp_quintic_arc_traj(_t,dt);   
+        }
+        else
+        {
+            std::cout<<"No valid trajectory (Single/Multiple/Arc) selected !!!"<<std::endl;
+        }
         /*std::cout<<"OSC ref traj:"<<std::endl;
          *        std::cout<<"pose: "<<pose_d.transpose()<<std::endl;
          *        std::cout<<"twist: "<<twist_d.transpose()<<std::endl;
@@ -776,18 +849,29 @@ void LBRNonPrehensileOSCClient::get_desPose_quintic_dt(double &_traj_duration, d
     }
     else if((_t > traj_duration)&&((s_linVel_norm>0.02)||(s_angVel_norm>0.02)))
     {
-        quintic_traj->interp_quintic_traj(traj_duration,pos_dt,vel_dt,acc_dt);
-        des_pose.p = toKDL(pos_dt);
-        des_cart_vel = KDL::Twist(toKDL(vel_dt),KDL::Vector::Zero());
-        des_cart_acc = KDL::Twist(toKDL(acc_dt),KDL::Vector::Zero());
-        
-        pose_d.head(3) = pos_dt;
-        twist_d.head(3) = vel_dt;
-        acc_d.head(3) = acc_dt;
-        interp_quintic_ort_traj(traj_duration, dt);
-        pose_d.tail(3) = eul_k_p1;
-        twist_d.tail(3) = w_k_p1;
-        acc_d.tail(3) = wd_k_p1;
+        if((traj_type=="Single")||(traj_type=="Multiple"))
+        {
+            quintic_traj->interp_quintic_traj(traj_duration,pos_dt,vel_dt,acc_dt);
+            des_pose.p = toKDL(pos_dt);
+            des_cart_vel = KDL::Twist(toKDL(vel_dt),KDL::Vector::Zero());
+            des_cart_acc = KDL::Twist(toKDL(acc_dt),KDL::Vector::Zero());
+            
+            pose_d.head(3) = pos_dt;
+            twist_d.head(3) = vel_dt;
+            acc_d.head(3) = acc_dt;
+            interp_quintic_ort_traj(traj_duration, dt);
+            pose_d.tail(3) = eul_k_p1;
+            twist_d.tail(3) = w_k_p1;
+            acc_d.tail(3) = wd_k_p1;
+        }
+        else if(traj_type == "Arc")
+        {
+            interp_quintic_arc_traj(traj_duration,dt);
+        }
+        else
+        {
+            std::cout<<"No valid trajectory (Single/Multiple/Arc) selected !!!"<<std::endl;
+        }
         
     }
     else
@@ -797,16 +881,16 @@ void LBRNonPrehensileOSCClient::get_desPose_quintic_dt(double &_traj_duration, d
         ROB_MOVE = false;        
     }
     /*else if((_t > traj_duration) && (_t < 1.1*traj_duration))
-    {
-        twist_d.setZero();
-        acc_d.setZero();
-    }
-    else if(_t > 1.1*traj_duration && s_linVel_norm<0.02 && s_angVel_norm<0.02)  // 0.1, 0.3
-    {
-        //std::cout<<"stops robot motion !!!"<<std::endl;
-        traj_plan_ready = false;
-        ROB_MOVE = false;
-    }*/
+     *    {
+     *        twist_d.setZero();
+     *        acc_d.setZero();
+}
+else if(_t > 1.1*traj_duration && s_linVel_norm<0.02 && s_angVel_norm<0.02)  // 0.1, 0.3
+{
+//std::cout<<"stops robot motion !!!"<<std::endl;
+traj_plan_ready = false;
+ROB_MOVE = false;
+}*/
     
     // Store the joint position for pd_tau computation
     for (unsigned int j=0; j<n_dof; j++)
@@ -828,6 +912,7 @@ void LBRNonPrehensileOSCClient::plan_quintic_ort_traj(std::vector<Eigen::Vector3
     std::vector<double> t_vec_;
     quat_knots.push_back(q0);
     unsigned int sInd, eInd;
+    
     for(unsigned int jj=0; jj<_acc_knot.size()/2; jj++)
     {
         sInd = jj*2;
@@ -882,6 +967,39 @@ void LBRNonPrehensileOSCClient::interp_quintic_ort_traj(double &_t, double &_dt)
     ort_quintic_traj->quat_plan_interp(t_k, t_k_p1, quat_count, qbar_k_p1, w_k_p1, wd_k_p1, "fixed");
     eul_k_p1 = quat_to_euler(qbar_k_p1);
     quat_count = quat_count + 1;
+}
+
+//******************************************************************************
+void LBRNonPrehensileOSCClient::interp_quintic_arc_traj(double& _t, double& _dt)
+{
+    Eigen::Vector3d pos_dt(0.0,0.0,0.0), vel_dt(0.0,0.0,0.0), acc_dt(0.0,0.0,0.0);
+    
+    des_cart_vel = KDL::Twist::Zero(); des_cart_acc = KDL::Twist::Zero();
+    Eigen::Vector3d zeroV(0.0,0.0,0.0);
+    
+    double t_k, t_k_p1;
+    t_k = _t;
+    t_k_p1 = _t + quat_h;
+    quintic_arc_traj->arc_plan_interp(t_k,t_k_p1,quat_count,pos_dt,vel_dt,acc_dt,"fixed");
+    
+    des_pose.p = toKDL(pos_dt);
+    des_cart_vel = KDL::Twist(toKDL(vel_dt),KDL::Vector::Zero());
+    des_cart_acc = KDL::Twist(toKDL(acc_dt),KDL::Vector::Zero());
+    
+    pose_d.head(3) = pos_dt;
+    twist_d.head(3) = vel_dt;
+    acc_d.head(3) = acc_dt;
+    /*if(_t >= time_knots.back())
+     *    {
+     *        twist_d.head(3) = zeroV;
+     *        acc_d.head(3) = zeroV;
+     *        des_cart_vel = KDL::Twist(KDL::Vector::Zero(),KDL::Vector::Zero());
+     *        des_cart_acc = KDL::Twist(KDL::Vector::Zero(),KDL::Vector::Zero());
+}*/
+    interp_quintic_ort_traj(_t, dt);
+    pose_d.tail(3) = eul_k_p1;
+    twist_d.tail(3) = w_k_p1;
+    acc_d.tail(3) = wd_k_p1;    
 }
 
 //******************************************************************************
@@ -1172,15 +1290,17 @@ void LBRNonPrehensileOSCClient::read_controlConfigFile(const char* filename)
                     target_cmd = tempV;
                 else if(traj_type == "Multiple")
                     rel_tgt_knots.push_back(tempV);
+                else if(traj_type == "Arc")
+                    arcAng_knots.push_back(tempV);
             }
             
             /*if((storeStr == "dt:")||(storeStr == "fricCoeff:")||(storeStr == "trajType:")||(storeStr == "trajDuration:")||(storeStr == "logFileName:"))
-                data_store = false;*/
+             *                data_store = false;*/
             if(storeStr == "Target:")
             {
-                if(traj_type == "Multiple")
+                if((traj_type == "Multiple")||(traj_type == "Arc"))
                 {
-                    if(rel_tgt_knots.size() == time_knots.size())
+                    if((rel_tgt_knots.size() == time_knots.size())||(arcAng_knots.size() == time_knots.size()))
                         data_store = false;
                 }
                 else
@@ -1190,7 +1310,7 @@ void LBRNonPrehensileOSCClient::read_controlConfigFile(const char* filename)
             }
             else
             {
-             data_store = false;   
+                data_store = false;   
             }
         }
         count = 0;
