@@ -1,0 +1,17 @@
+dt:
+0.003
+fricCoeff:
+0.19
+objType:
+dummy
+trajType:
+Arc
+trajDuration:
+0,1.325
+Target:
+0,0,0
+0,0,1.0
+logFileName:
+nonprehensileOSC_qpT_02f_SyDf_251122.txt
+recordData:
+false
